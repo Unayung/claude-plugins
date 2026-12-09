@@ -66,9 +66,12 @@ fi
 ### 間隔固定 60 秒，不要做成可調
 
 2026-09-01 實測 `/notifications` 回應標頭：`Cache-Control: private, max-age=60`
-（資料宣告 60 秒內 fresh）、`X-Poll-Interval: 60`，且 `gh api` 不送 conditional
-request 所以每次實扣額度。調更短只會拿到同一份快取、延遲不變、額度多花數倍。
+（資料宣告 60 秒內 fresh）、`X-Poll-Interval: 60`。調更短只會拿到同一份快取、延遲不變。
 使用者要求調快就把這段講給他聽。
+
+`gh api` 自己不送 conditional request，所以迴圈手動帶 `If-None-Match`（上一輪的 ETag）。
+2026-12-09 實測：回 304 不扣 core 額度（連打 10 次 used 不動），`since` 每輪不同也照樣
+304，沒有新通知的時段一小時從 60 次降到 0。`If-Modified-Since` 無效，GitHub 照樣回 200。
 
 ### arm
 
@@ -106,6 +109,7 @@ REASONS='["review_requested","assign","mention","team_mention"]'
 #   2. 時鐘偏移：本機比 GitHub 快的話，快多少就漏多少
 # 退 1 秒是因為 since 是嚴格大於；代價是邊界上偶爾重複一則，比漏掉好。
 since=$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)
+etag=   # 上一次 200 回應的 ETag，見上方「間隔固定 60 秒」
 
 # thread id -> 上次通知時該 thread 的 latest_comment_url。只存在記憶體裡：
 # 重開 watch 就重來，最多在第一輪重複一則，比落地檔案要處理清理與並發划算。
@@ -190,7 +194,16 @@ fire_pending() {
 while true; do
   round=$((round + 1))
   resp=$(mktemp)
-  if timeout 30 gh api -i "/notifications?since=$since&all=false&per_page=50" > "$resp" 2>&1; then
+  hdr=(); [ -n "$etag" ] && hdr=(-H "If-None-Match: $etag")
+  timeout 30 gh api -i "${hdr[@]}" "/notifications?since=$since&all=false&per_page=50" > "$resp" 2>&1
+  rc=$?
+  st=$(sed -n 's/^HTTP\/[0-9.]* \([0-9][0-9]*\).*/\1/p' "$resp" | head -1)
+  if [ "$st" = 304 ]; then
+    # 沒有新通知，since 與 etag 都不動。gh 對 304 回 exit 1（stderr 印 `gh: HTTP 304`），
+    # 要在失敗分支之前攔下來，不然每分鐘印一次假警告。
+    :
+  elif [ $rc -eq 0 ]; then
+    etag=$(sed -n 's/^[Ee][Tt]ag: *//p' "$resp" | head -1 | tr -d '\r')
     # ⚠️ 不要加「跳過 bot 帳號」那一層。codex-review / post-review 都是
     # github-actions[bot]，而它們貼的是 P1 findings —— 2026-09-02 差點把兩個
     # P1（清空工具綁定、缺 confirm 的破壞性頻道解綁）濾掉。降噪要看內容不看來源。
@@ -238,7 +251,6 @@ while true; do
       echo "⚠️ doorbell: 取不到回應的 Date 標頭，since 未前進（仍為 $since）"
     fi
   else
-    rc=$?
     # 一定要把實際錯誤帶出來。只印「失敗了」等於逼下一個人從外面猜，而外面
     # 什麼都重現不出來——2026-09-02 為此連查了六輪環境、額度、fd、mktemp 全是好的。
     echo "⚠️ doorbell: gh notifications 失敗（exit=$rc），保留 since=$since 下輪重查"
@@ -285,6 +297,44 @@ gh api -X PATCH /notifications/threads/<thread_id>
 
 `thread_id` 從上面查詢加 `.id` 取得。**不要**用 `PUT /notifications` 全標已讀——
 那會把還沒處理的一起蓋掉。
+
+## 大量分流／清理：先算次數，狀態用 GraphQL 一批查
+
+未讀積了幾百、上千則要分流時，**不要逐則打 REST**。2026-12-09 一個 session 寫了逐則
+檢查的腳本，每則重抓 thread、`gh pr view`、查 reviews 各一次，1500 則約 4500 次，
+把一小時的 core 額度（5000，gh、Hermes、所有 session 共用）用光，連 `hermes update` 都被擋。
+
+- 列表本身已經有 `reason`、`subject.type`、`subject.url`，不用再 GET 每個 thread。
+  列表本身也要錢：notifications 每頁上限 50，reason 是抓下來才過濾，所以是「未讀總數÷50」次
+  （12-09 實測約 45 次）
+- PR／issue 狀態用 GraphQL alias 一批查：實測 38 則一個查詢、cost 1，扣的是 GraphQL 另一份額度
+- 標已讀的 PATCH 一則一次，省不掉。動手前先算總次數、看 `gh api rate_limit`，
+  超過約 500 次先跟使用者講
+
+```bash
+cd "$(mktemp -d)"
+gh api "/notifications?all=false&per_page=50" --paginate --jq \
+  '.[]|select(.reason|IN("review_requested","assign","mention","team_mention"))
+    |select(.subject.url // ""|test("/(pulls|issues)/[0-9]+$"))
+    |"\(.id) \(.subject.url|sub(".*/repos/";""))"' > threads.txt
+me=$(gh api graphql -f query='{viewer{login}}' --jq .data.viewer.login)
+split -l 50 threads.txt batch.
+for f in batch.*; do
+  q=$(jq -Rrn --arg me "$me" '[inputs|split(" ")|{id:.[0], p:(.[1]|split("/"))}]
+    | "query{" + (map("t\(.id):repository(owner:\"\(.p[0])\",name:\"\(.p[1])\"){issueOrPullRequest(number:\(.p[3])){... on PullRequest{state headRefOid reviews(author:\"\($me)\",last:1){nodes{commit{oid}}}} ... on Issue{state}}}") | join(" ")) + "}"' < "$f")
+  # 用 | jq 不用 --jq：批次裡只要一筆查不到（repo 刪了、沒權限），gh 回 exit 1 並忽略 --jq，
+  # 改吐原始 JSON。其他筆的資料仍在，不能整批丟掉；查不到的那則不輸出，維持未讀。
+  gh api graphql -f query="$q" | jq -r '.data|to_entries[]|select(.value.issueOrPullRequest)
+    |.value.issueOrPullRequest as $x
+    |"\(.key[1:]) \($x.state) \(if $x.headRefOid == null then "-"
+        elif $x.reviews.nodes[0] == null then "no-review"
+        elif $x.reviews.nodes[0].commit.oid == $x.headRefOid then "same-head"
+        else "head-moved" end)"'
+done
+```
+
+輸出每行 `<thread_id> <OPEN|MERGED|CLOSED> <same-head|head-moved|no-review|->`，
+MERGED／CLOSED 的通常可以直接標已讀。
 
 ## 認領任務
 
