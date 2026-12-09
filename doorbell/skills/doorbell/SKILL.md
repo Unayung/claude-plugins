@@ -23,11 +23,24 @@ gh api "/notifications?all=false&per_page=100" --paginate --jq \
 `subject.url` 是 API 網址。要給人點的連結把 `api.github.com/repos/X/pulls/N`
 轉成 `github.com/X/pull/N`，或用 `gh pr view <n> -R <repo> --web`。
 
+再補兩個 search 集合——**自己對自己做的動作不會產生通知**（見 watch 裡的說明），
+自己指派的、另一個 session 用同一個帳號 request review 的，上面那條查不到：
+
+```bash
+gh api -X GET search/issues -f q="is:open assignee:@me" -f per_page=100 \
+  --jq '.items[]|"- [assigned] \(.repository_url|sub(".*/repos/";""))#\(.number) — \(.title)\n  \(.html_url)"'
+gh api -X GET search/issues -f q="is:open is:pr review-requested:@me" -f per_page=100 \
+  --jq '.items[]|"- [review requested] \(.repository_url|sub(".*/repos/";""))#\(.number) — \(.title)\n  \(.html_url)"'
+```
+
+兩邊會重疊（別人指派的兩邊都有），合併成一份清單再回答。這兩個集合是「現況」，
+不是「新動靜」：待 review 放了一週的也會在裡面，回答時照實說是既有的。
+
 清單空的就直接說沒有，不要編。
 
-**這裡刻意不套 `watch` 的 author 過濾。** watch 是推播、重精確（不吵人）；
+**這裡收 `author`，`watch` 不收。** watch 是推播、重精確（不吵人）；
 這裡是使用者主動問、重召回（不漏）。兩條路不對稱是設計，不是遺漏——
-watch 那道過濾在「留言之後緊接著有 push」時會蓋掉那則留言，用這個指令補得回來。
+自己 PR 的動靜不值得打斷人，但主動問的時候該看得到。
 
 ## `watch`：在這個 session 掛上即時輪詢
 
@@ -83,7 +96,10 @@ flock -n 9 || {
 
 export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:$PATH"
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
-REASONS='["review_requested","assign","mention","team_mention","author"]'
+# watch 不收 author。自己開的 PR 每推一個 commit、CI 每留一次言都會觸發，
+# 而那幾乎都是自己已經知道的事——2026-09-03 實測一個下午累積 15 則，全部是噪音。
+# 想看自己 PR 的動靜就打 `/doorbell`，上面那條查詢仍然收 author。
+REASONS='["review_requested","assign","mention","team_mention"]'
 
 # 下一輪的 since 用「回應的 Date 標頭」而不是本地 date。用本地時鐘有兩個漏洞：
 #   1. 空窗：API 回應產生後、本地取時間前落地的通知，下一輪的 since 會跳過它
@@ -91,21 +107,126 @@ REASONS='["review_requested","assign","mention","team_mention","author"]'
 # 退 1 秒是因為 since 是嚴格大於；代價是邊界上偶爾重複一則，比漏掉好。
 since=$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)
 
+# thread id -> 上次通知時該 thread 的 latest_comment_url。只存在記憶體裡：
+# 重開 watch 就重來，最多在第一輪重複一則，比落地檔案要處理清理與並發划算。
+declare -A seen
+
+# ── 通知 API 的盲點：自己對自己做的動作 ─────────────────────────────
+# GitHub 不為「自己觸發的事件」發通知。用自己的帳號指派自己、或另一個 session
+# 拿同一個 gh 帳號 request review，/notifications 裡根本沒有這一筆——
+# 2026-09-11 有兩支 PR 就是 `assigned actor=Unayung target=Unayung`，
+# 通知一筆都沒有，doorbell 自然沉默。所以另外用 search 看「現在指派給我」與
+# 「現在等我 review」這兩個集合，有新成員進來才響；第一輪只記錄現況不響，
+# 否則一 arm 就把所有既有的待 review 倒出來。
+#
+# 別人觸發的指派兩條路都看得到，不去重就每次響兩聲。search 那條因此晚兩輪才響，
+# 期間（往前推 NOTIFIED_WINDOW 輪內）通知那條已經為同一件事響過就不響。
+# 往前推是因為 search 索引有時比通知慢，通知可能先到。同一件事的鍵是
+# 「種類 + owner/repo#編號」，種類只有 assign／review，mention 不算同一件事。
+# 代價：自己指派的那種延遲約 2 分鐘。
+NOTIFIED_WINDOW=5
+declare -A notified   # 鍵 -> 通知那條最後一次為它響的輪次
+declare -A pending    # 鍵 -> search 第一次看到它的輪次（還沒決定要不要響）
+declare -A members    # 鍵 -> 標題；search 集合目前的成員
+declare -A primed     # 種類 -> 1：這個種類已經成功查過至少一次
+round=0
+
+search_members() {  # $1=種類 $2=查詢
+  local kind=$1 q=$2 out rc flag key title mk err
+  local -A cur=()
+  # stderr 要分開接，不能 2>&1：環境裡任何工具往 stderr 寫一行（2026-09-12 實測 mise 的
+  # `WARN missing: claude@2.1.269`）都會變成 out 的第一行，flag 就不是 true/false，
+  # 每一輪都被判成失敗跳過——而那個樣子跟「API 真的壞了」一模一樣。失敗時仍然要把
+  # stderr 印出來（不印等於自己蒙眼），只是不讓它污染解析。
+  err=$(mktemp)
+  out=$(timeout 30 gh api -X GET search/issues -f q="$q" -f per_page=100 \
+        --jq '.incomplete_results, (.items[]|[((.repository_url|sub(".*/repos/";""))+"#"+(.number|tostring)), .title]|@tsv)' 2>"$err")
+  rc=$?
+  flag=${out%%$'\n'*}
+  if [ $rc -ne 0 ] || { [ "$flag" != true ] && [ "$flag" != false ]; }; then
+    # 失敗就整輪跳過、集合不動，下一輪再比；不然會把「查不到」當成「全部移出」，
+    # 等查得到時又當成全部新進來，一次響一整排。
+    echo "⚠️ doorbell: search（$kind）失敗（exit=$rc），這輪跳過"
+    { printf '%s' "$out" | head -c 200; printf ' ‖ stderr: '; head -c 200 "$err"; } | tr '\n' ' ' | sed 's/^/   └ /'; echo
+    rm -f "$err"
+    return
+  fi
+  rm -f "$err"
+  [ "$flag" = true ] && echo "⚠️ doorbell: search（$kind）回報 incomplete_results，這輪結果可能不完整"
+  while IFS=$'\t' read -r key title; do
+    [ -n "$key" ] && cur["$key"]=$title
+  done < <(printf '%s\n' "$out" | tail -n +2)
+  for key in "${!cur[@]}"; do
+    mk="$kind $key"
+    if [ -z "${members[$mk]+x}" ] && [ -n "${primed[$kind]}" ]; then
+      pending[$mk]=$round
+    fi
+    members[$mk]=${cur[$key]}
+  done
+  # 移出集合的要清掉，之後再進來（例如作者 re-request review）才會再響
+  for mk in "${!members[@]}"; do
+    [[ $mk == "$kind "* ]] || continue
+    if [ -z "${cur[${mk#* }]+x}" ]; then unset 'members[$mk]' 'pending[$mk]'; fi
+  done
+  primed[$kind]=1
+}
+
+fire_pending() {
+  local pk p n kind label
+  for pk in "${!pending[@]}"; do
+    # 先取到變數再算：鍵裡有 `#`，直接放進 (( )) 會被當成「進位#數字」語法
+    p=${pending[$pk]}
+    (( round - p >= 2 )) || continue
+    n=${notified[$pk]:-}
+    if [ -z "$n" ] || (( n < p - NOTIFIED_WINDOW )); then
+      kind=${pk%% *}
+      [ "$kind" = assign ] && label=assign || label=review_requested
+      echo "🔔 [$label·search] ${pk#* } — ${members[$pk]}"
+    fi
+    unset 'pending[$pk]'
+  done
+}
+
 while true; do
+  round=$((round + 1))
   resp=$(mktemp)
   if timeout 30 gh api -i "/notifications?since=$since&all=false&per_page=50" > "$resp" 2>&1; then
-    # author 這一類要多一道：`latest_comment_url` 等於 subject.url 代表最後動作
-    # 不是留言（merge / push / CI 狀態），純噪音。實測未讀 24 筆裡 22 筆是這種。
-    #
-    # ⚠️ 不要再加「跳過 bot 帳號」那一層。codex-review / post-review 都是
+    # ⚠️ 不要加「跳過 bot 帳號」那一層。codex-review / post-review 都是
     # github-actions[bot]，而它們貼的是 P1 findings —— 2026-09-02 差點把兩個
     # P1（清空工具綁定、缺 confirm 的破壞性頻道解綁）濾掉。降噪要看內容不看來源。
-    awk 'f{print} /^\r?$/{f=1}' "$resp" \
+    #
+    # 去重的鍵是 thread id + latest_comment_url，不是 reason。GitHub 對同一個
+    # thread 的每次 push / CI 狀態變化都會更新通知，而 latest_comment_url 只有
+    # 真的有人留言才會變 —— 一支一天推 25 個 commit 的 PR（2026-09-03 實測）
+    # 用 reason 過濾擋不住，用這個鍵一次也不會多響。
+    # ⚠️ 這裡一定要用 process substitution（`done < <(...)`）而不是
+    # `... | while`：管線會把 while 丟進 subshell，seen 每輪重置成空，
+    # 去重靜默失效——而失效的樣子跟「本來就有新留言」一模一樣，不會有人發現。
+    #
+    # 看過的 thread 只有在 latest_comment_url 變成「真的留言」時才響。它也會變成
+    # null 或等於 subject.url——那代表最後一個動作不是留言（merge、刪分支、同步分支）。
+    # 2026-09-11 同樣那兩支 PR 合併後二十分鐘各變成 null 一次，沒人留言卻各響一聲。
+    # 第一次看到的 thread 不受這條限制：新的 review 請求本來就沒有留言。
+    while IFS=$'\t' read -r tid lcu surl nk line; do
+      [ -z "$tid" ] && continue
+      [ "${seen[$tid]-}" = "$lcu" ] && continue
+      first=${seen[$tid]+no}
+      seen[$tid]="$lcu"
+      if [ -z "$first" ] || { [ "$lcu" != "-" ] && [ "$lcu" != "$surl" ]; }; then
+        echo "$line"
+        # 記下響過的指派／review 請求，search 那條就不會為同一件事再響
+        [ "$nk" != "-" ] && notified[$nk]=$round
+      fi
+    done < <(awk 'f{print} /^\r?$/{f=1}' "$resp" \
       | jq -r ".[]|select(.reason|IN(${REASONS}[]))
-               |select(.reason != \"author\"
-                       or (.subject.latest_comment_url != null
-                           and .subject.latest_comment_url != .subject.url))
-               |\"🔔 [\(.reason)] \(.repository.full_name) — \(.subject.title)\""
+               |((.subject.url // \"\"
+                  | capture(\"repos/(?<r>[^/]+/[^/]+)/(pulls|issues)/(?<n>[0-9]+)\")) // null) as \$m
+               |(if \$m != null and (.reason == \"assign\" or .reason == \"review_requested\")
+                 then (if .reason == \"assign\" then \"assign\" else \"review\" end) + \" \" + \$m.r + \"#\" + \$m.n
+                 else \"-\" end) as \$nk
+               |[.id, (.subject.latest_comment_url // \"-\"), (.subject.url // \"-\"), \$nk,
+                 \"🔔 [\(.reason)] \(.repository.full_name) — \(.subject.title)\"]
+               |@tsv")
     # 只有成功才推進 since。失敗就保留原值，下一輪重查同一個區間，不會漏。
     # 用 sed 不用 grep：某些環境的 grep 對 -im1 這種合併短選項會炸
     # （實測 "unknown option '-G'"），而且是靜默的——d 變空、since 永遠不前進。
@@ -125,6 +246,10 @@ while true; do
     echo
   fi
   rm -f "$resp"
+  # search 有自己的額度（每分鐘 30 次），每輪兩次不影響 /notifications 那份
+  search_members assign "is:open assignee:@me"
+  search_members review "is:open is:pr review-requested:@me"
+  fire_pending
   sleep 60
 done
 ```
